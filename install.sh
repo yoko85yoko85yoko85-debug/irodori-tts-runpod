@@ -5,17 +5,17 @@
 # and verified with one test synthesis, then the Gradio UI is started.
 # Reference audio + Japanese text -> WAV. No video generation.
 # Usage: bash install-irodori-tts.sh
-#        optional IRODORI_DIR=/opt/irodori-tts IRODORI_PORT=7860 IRODORI_NO_START=1
+#        optional IRODORI_DIR=/opt/irodori-tts IRODORI_PORT=8188 IRODORI_NO_START=1
 set -euo pipefail
 unset PIP_CONSTRAINT PIP_BUILD_CONSTRAINT PIP_EXTRA_INDEX_URL PIP_INDEX_URL PYTHONPATH
 export PYTHONUNBUFFERED=1
 IRODORI_DIR="${IRODORI_DIR:-/opt/irodori-tts}"
-IRODORI_PORT="${IRODORI_PORT:-7860}"
+IRODORI_PORT="${IRODORI_PORT:-8188}"
 IRODORI_NO_START="${IRODORI_NO_START:-0}"
 IRODORI_REPO_REV="8761685dfca6fa5fd56a4f1db0316f8254a4ee6a"
 if [[ "${1:-}" == "--help" ]]; then
-  echo 'Usage: bash install-irodori-tts.sh; optional IRODORI_DIR=/opt/irodori-tts IRODORI_PORT=7860 IRODORI_NO_START=1'
-  echo 'Requires Linux x86_64, root, NVIDIA GPU (16GB+ VRAM recommended), at least 30GiB free (60GB container disk recommended). Expose IRODORI_PORT (default 7860) in the Pod settings.'
+  echo 'Usage: bash install-irodori-tts.sh; optional IRODORI_DIR=/opt/irodori-tts IRODORI_PORT=8188 IRODORI_NO_START=1'
+  echo 'Requires Linux x86_64, root, NVIDIA GPU (16GB+ VRAM recommended), at least 30GiB free (60GB container disk recommended). Expose IRODORI_PORT (default 8188) in the Pod settings.'
   exit 0
 fi
 [[ $(id -u) == 0 ]] || { echo 'Run in the Pod Jupyter Terminal as root (or sudo bash this script).'; exit 1; }
@@ -81,21 +81,37 @@ cat > "$IRODORI_DIR/start-irodori.sh" <<'START'
 #!/usr/bin/env bash
 set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-PORT="${IRODORI_PORT:-7860}"
+PORT="${IRODORI_PORT:-8188}"
+INTERNAL="$PORT"
+# RunPod ComfyUI template: an auth proxy owns public 8188 and forwards to
+# 18188. Run Gradio on 18188 behind it (password-protected, same URL).
+if [[ "$PORT" == 8188 && -f /opt/comfyui-auth-proxy/auth_proxy.py ]] && grep -q 'COMFYUI_INTERNAL_PORT=18188' /start.sh 2>/dev/null; then
+  INTERNAL=18188
+  code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8188/ || true)
+  if [[ "$code" == 000 ]]; then
+    echo 'Template password proxy on 8188 is not responding. Set COMFYUI_PASSWORD in Pod settings and let template startup complete.'
+    exit 1
+  fi
+  echo "Template auth proxy detected: Gradio on internal $INTERNAL behind public 8188."
+fi
 export HF_HOME="$HERE/cache/hf" UV_CACHE_DIR="$HERE/cache/uv" TMPDIR="$HERE/tmp"
 if [[ -f "$HERE/irodori.pid" ]] && kill -0 "$(cat "$HERE/irodori.pid")" 2>/dev/null; then
   kill "$(cat "$HERE/irodori.pid")" || true
   sleep 2
 fi
+if python3 -c "import socket,sys;s=socket.socket();sys.exit(0 if s.connect_ex(('127.0.0.1',$INTERNAL))==0 else 1)"; then
+  echo "Port $INTERNAL is already in use (ComfyUI running?). Stop it first, or set IRODORI_PORT to a free port."
+  exit 1
+fi
 cd "$HERE/Irodori-TTS"
 nohup "$HERE/bin/uv" run --no-sync python gradio_app.py \
   --checkpoint Aratako/Irodori-TTS-v5-Small \
-  --server-name 0.0.0.0 --server-port "$PORT" \
+  --server-name 0.0.0.0 --server-port "$INTERNAL" \
   >> "$HERE/irodori.log" 2>&1 &
 echo $! > "$HERE/irodori.pid"
 for _ in $(seq 1 120); do
-  if curl -fsS "http://127.0.0.1:$PORT/" >/dev/null 2>&1; then
-    echo "READY: Irodori-TTS Gradio UI on port $PORT"
+  if curl -fsS "http://127.0.0.1:$INTERNAL/" >/dev/null 2>&1; then
+    echo "READY: Irodori-TTS Gradio UI on port $PORT (internal $INTERNAL)"
     exit 0
   fi
   if ! kill -0 "$(cat "$HERE/irodori.pid")" 2>/dev/null; then
@@ -115,7 +131,7 @@ Model: Aratako/Irodori-TTS-v5-Small. Upstream: Aratako/Irodori-TTS.
 
 ## Web UI
 Start/restart: `bash /opt/irodori-tts/start-irodori.sh`
-Open the Pod HTTP service on port 7860 (expose it in Pod settings).
+Open the Pod HTTP service on port 8188 (expose it in Pod settings).
 In the UI, upload reference audio, enter the Japanese line, generate,
 and download the WAV. The generated WAV can be fed to Wan2.2-S2V
 lip-sync as the original audio.
@@ -142,5 +158,5 @@ printf '\nOpen the Pod HTTP service on port %s for the Irodori-TTS UI.\n' "$IROD
 echo 'Upload reference audio, enter a Japanese line, generate, download the WAV.'
 echo 'Test synthesis: '"$IRODORI_DIR/outputs/install-test.wav"
 echo 'Log: '"$IRODORI_DIR/irodori.log"
-echo 'Note: the UI has no login; anyone with the Pod URL can use it while it runs.'
+echo 'Note: on a ComfyUI template the UI sits behind the template password proxy; otherwise it has no login.'
 echo 'Container disk is deleted when the Pod is terminated.'
