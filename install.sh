@@ -40,7 +40,7 @@ export HF_HOME="$IRODORI_DIR/cache/hf" UV_CACHE_DIR="$IRODORI_DIR/cache/uv" TMPD
 exec 9>"$IRODORI_DIR/install.lock"
 flock -n 9 || { echo 'Another Irodori-TTS install is already running.'; exit 1; }
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ffmpeg curl ca-certificates build-essential libgomp1 libsndfile1
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ffmpeg curl ca-certificates build-essential libgomp1 libsndfile1 psmisc
 # uv (manages Python 3.12 + dependencies exactly as upstream specifies)
 if [[ ! -x "$IRODORI_DIR/bin/uv" ]]; then
   curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$IRODORI_DIR/bin" UV_NO_MODIFY_PATH=1 sh
@@ -100,8 +100,32 @@ if [[ -f "$HERE/irodori.pid" ]] && kill -0 "$(cat "$HERE/irodori.pid")" 2>/dev/n
   sleep 2
 fi
 if python3 -c "import socket,sys;s=socket.socket();sys.exit(0 if s.connect_ex(('127.0.0.1',$INTERNAL))==0 else 1)"; then
-  echo "Port $INTERNAL is already in use (ComfyUI running?). Stop it first, or set IRODORI_PORT to a free port."
-  exit 1
+  # The Pod template auto-starts ComfyUI on the internal port. Stop it so
+  # Irodori-TTS can take over 8188, but never while it is generating.
+  if [[ "$INTERNAL" == 18188 ]]; then
+    if ! python3 - <<'QUEUE'
+import json,sys,urllib.request
+try:
+    q=json.load(urllib.request.urlopen("http://127.0.0.1:18188/queue",timeout=5))
+except Exception:
+    sys.exit(0)  # not ComfyUI, or not answering: fall through to stop
+busy=len(q.get("queue_running",[]))+len(q.get("queue_pending",[]))
+if busy:
+    print(f"ComfyUI has {busy} job(s) running/queued; not stopping it. Wait for it to finish, then re-run.")
+    sys.exit(1)
+QUEUE
+    then exit 1; fi
+    echo "Stopping the template ComfyUI on $INTERNAL so Irodori-TTS can use 8188..."
+    fuser -k "$INTERNAL/tcp" >/dev/null 2>&1 || true
+    for _ in $(seq 1 15); do
+      python3 -c "import socket,sys;s=socket.socket();sys.exit(0 if s.connect_ex(('127.0.0.1',$INTERNAL))==0 else 1)" || break
+      sleep 1
+    done
+  fi
+  if python3 -c "import socket,sys;s=socket.socket();sys.exit(0 if s.connect_ex(('127.0.0.1',$INTERNAL))==0 else 1)"; then
+    echo "Port $INTERNAL is still in use. Stop that service first, or set IRODORI_PORT to a free port."
+    exit 1
+  fi
 fi
 cd "$HERE/Irodori-TTS"
 nohup "$HERE/bin/uv" run --no-sync python gradio_app.py \
